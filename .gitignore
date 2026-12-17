@@ -1,0 +1,4 @@
+.venv/
+.env
+chat_settings.json
+__pycache__/
