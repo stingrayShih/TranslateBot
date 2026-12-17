@@ -99,4 +99,10 @@ def _parse(data: dict) -> Translation:
         obj = json.loads(raw)
     except json.JSONDecodeError as e:
         raise TranslationError(f"model did not return JSON: {raw[:300]}") from e
-    return Translation(skip=bool(obj.get("skip")), text=str(obj.get("translation", "")).strip())
+    if not isinstance(obj, dict) or not isinstance(obj.get("skip"), bool):
+        raise TranslationError(f"model returned unexpected JSON: {raw[:300]}")
+    if obj["skip"]:
+        return Translation(skip=True, text="")
+    if not isinstance(obj.get("translation"), str):
+        raise TranslationError(f"model returned unexpected JSON: {raw[:300]}")
+    return Translation(skip=False, text=obj["translation"].strip())

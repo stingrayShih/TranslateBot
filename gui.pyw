@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -24,7 +25,7 @@ ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / ".env"
 VENV_PY = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW：子程式不要跳出黑色視窗
-STOP_TIMEOUT_MS = 15000
+STOP_TIMEOUT_MS = 30000  # bot.py 關閉時最多花 20 秒翻完排隊中的訊息
 
 FONT = ("Microsoft JhengHei UI", 10)
 MONO = ("Consolas", 9)
@@ -45,6 +46,22 @@ SECRET_KEYS = {"TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY"}
 
 # ---------- .env 讀寫 ----------
 
+_DOUBLE_QUOTE_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def _parse_env_value(raw: str) -> str:
+    """與 python-dotenv（bot.py 讀 .env 用的套件）的解析方式一致。"""
+    raw = raw.strip()
+    quote = raw[:1]
+    if quote in ("'", '"'):
+        m = re.match(quote + r"((?:\\.|[^" + quote + r"\\])*)" + quote, raw)
+        if m:
+            if quote == "'":
+                return re.sub(r"\\([\\'])", r"\1", m[1])
+            return re.sub(r"\\([\\'\"abfnrtv])", lambda e: _DOUBLE_QUOTE_ESCAPES.get(e[1], e[1]), m[1])
+    return re.sub(r"\s+#.*", "", raw).rstrip()
+
+
 def read_env() -> dict[str, str]:
     values: dict[str, str] = {}
     if not ENV_FILE.exists():
@@ -54,10 +71,10 @@ def read_env() -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, val = line.partition("=")
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-            val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-        values[key.strip()] = val
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        values[key] = _parse_env_value(val)
     return values
 
 

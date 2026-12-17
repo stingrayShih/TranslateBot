@@ -17,11 +17,12 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import Message, Update
+from telegram.error import BadRequest, NetworkError, RetryAfter
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from translator import GeminiTranslator, TranslationError
 
-load_dotenv(Path(__file__).with_name(".env"))
+load_dotenv(Path(__file__).with_name(".env"), interpolate=False)
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("translator-bot")
@@ -31,12 +32,14 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DEFAULT_LANG_A = os.getenv("DEFAULT_LANG_A", "繁體中文")
 DEFAULT_LANG_B = os.getenv("DEFAULT_LANG_B", "English")
-CONTEXT_MESSAGES = int(os.getenv("CONTEXT_MESSAGES", "5"))
+CONTEXT_MESSAGES = max(0, int(os.getenv("CONTEXT_MESSAGES", "5")))
 REPLY_TO_ORIGINAL = os.getenv("REPLY_TO_ORIGINAL", "false").lower() == "true"
 KEEP_AWAKE = os.getenv("KEEP_AWAKE", "true").lower() == "true"
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE", Path(__file__).with_name("chat_settings.json")))
 
-TELEGRAM_MAX_LEN = 4096
+TELEGRAM_MAX_LEN = 4096  # Telegram 以 UTF-16 code unit 計算長度
+SEND_ATTEMPTS = 8
+SHUTDOWN_DRAIN_SECONDS = 20  # 要小於 gui.pyw 的強制關閉時間
 
 
 # ---------- 每個聊天室的設定（語言、開關），存成 JSON ----------
@@ -56,7 +59,18 @@ class Settings:
 
     def update(self, chat_id: int, **changes) -> None:
         self._data.setdefault(str(chat_id), {}).update(changes)
-        self._path.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), "utf-8")
+        self._save()
+
+    def move(self, old_chat_id: int, new_chat_id: int) -> None:
+        """群組升級成超級群組時 chat id 會變，設定跟著搬過去。"""
+        if str(old_chat_id) in self._data:
+            self._data[str(new_chat_id)] = self._data.pop(str(old_chat_id))
+            self._save()
+
+    def _save(self) -> None:
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), "utf-8")
+        os.replace(tmp, self._path)
 
 
 # ---------- 每個聊天室一條佇列 + 一個 worker，保證依序翻譯、依序發出 ----------
@@ -85,13 +99,11 @@ async def chat_worker(chat_id: int, cq: ChatQueue, app: Application) -> None:
         job = await cq.queue.get()
         try:
             s = settings.get(chat_id)
-            result = await translator.translate(job.text, s["lang_a"], s["lang_b"], list(cq.history))
-            if not result.skip and result.text:
-                out = f"{job.sender}: {result.text}"[:TELEGRAM_MAX_LEN]
-                if REPLY_TO_ORIGINAL:
-                    await job.message.reply_text(out, do_quote=True)
-                else:
-                    await app.bot.send_message(chat_id, out)
+            if s["enabled"]:
+                result = await translator.translate(job.text, s["lang_a"], s["lang_b"], list(cq.history))
+                if not result.skip and result.text:
+                    for chunk in split_for_telegram(f"{job.sender}: {result.text}"):
+                        await send_with_retry(job.message, chunk)
         except TranslationError as e:
             log.error("translate failed in chat %s: %s", chat_id, e)
         except Exception:
@@ -99,6 +111,41 @@ async def chat_worker(chat_id: int, cq: ChatQueue, app: Application) -> None:
         finally:
             cq.history.append(f"{job.sender}: {job.text}")
             cq.queue.task_done()
+
+
+def split_for_telegram(text: str) -> list[str]:
+    chunks, current, size = [], [], 0
+    for ch in text:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if size + width > TELEGRAM_MAX_LEN:
+            chunks.append("".join(current))
+            current, size = [], 0
+        current.append(ch)
+        size += width
+    chunks.append("".join(current))
+    return chunks
+
+
+async def send_with_retry(original: Message, text: str) -> None:
+    """發到原訊息所在的聊天室（論壇群組則是同一個主題）。被限流或網路錯誤時重送，保持順序。"""
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            await original.reply_text(text, do_quote=REPLY_TO_ORIGINAL, allow_sending_without_reply=True)
+            return
+        except RetryAfter as e:
+            if attempt == SEND_ATTEMPTS:
+                raise
+            delay = e.retry_after
+            delay = delay.total_seconds() if hasattr(delay, "total_seconds") else delay
+            log.warning("Telegram 限流，%s 秒後重送", delay)
+            await asyncio.sleep(delay)
+        except BadRequest:
+            raise
+        except NetworkError as e:
+            if attempt == SEND_ATTEMPTS:
+                raise
+            log.warning("送出失敗（%s），重試第 %d 次", e, attempt)
+            await asyncio.sleep(min(2 ** attempt, 30))
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -109,13 +156,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not text:
         return
     chat_id = msg.chat_id
-    if not context.application.bot_data["settings"].get(chat_id)["enabled"]:
-        return
 
-    if msg.from_user:
-        sender = msg.from_user.full_name
-    elif msg.sender_chat:  # 匿名管理員或頻道身分發言
+    if msg.sender_chat:  # 匿名管理員或以頻道身分發言；這時 from_user 是假的 "Group" 帳號
         sender = msg.sender_chat.title or "?"
+    elif msg.from_user:
+        sender = msg.from_user.full_name
     else:
         sender = "?"
 
@@ -126,6 +171,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         cq.worker = asyncio.create_task(chat_worker(chat_id, cq, context.application))
     # PTB 預設逐一處理 update，所以 put 的順序 = 訊息抵達順序
     await cq.queue.put(Job(sender, text, msg))
+
+
+async def on_migrate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if msg.migrate_to_chat_id:
+        context.application.bot_data["settings"].move(msg.chat_id, msg.migrate_to_chat_id)
 
 
 # ---------- 指令 ----------
@@ -197,11 +248,23 @@ async def post_init(app: Application) -> None:
         threading.Thread(target=wait_for_stop, daemon=True).start()
 
 
+async def post_stop(app: Application) -> None:
+    # Telegram 已把收到的訊息標成已讀，這裡不翻完的話之後也不會再收到
+    pending = [cq.queue.join() for cq in chat_queues.values()]
+    try:
+        await asyncio.wait_for(asyncio.gather(*pending), SHUTDOWN_DRAIN_SECONDS)
+    except asyncio.TimeoutError:
+        left = sum(cq.queue.qsize() for cq in chat_queues.values())
+        log.warning("關閉前還有 %d 則訊息沒翻完，已放棄", left)
+
+
 async def post_shutdown(app: Application) -> None:
     for cq in chat_queues.values():
         if cq.worker:
             cq.worker.cancel()
-    await app.bot_data["translator"].close()
+    translator = app.bot_data.get("translator")  # 啟動失敗（例如 token 錯誤）時還沒建立
+    if translator:
+        await translator.close()
 
 
 def set_keep_awake(on: bool) -> None:
@@ -225,12 +288,13 @@ def main() -> None:
         log.error("缺少 TELEGRAM_BOT_TOKEN 或 GEMINI_API_KEY，請先在 .env（或 UI 的設定）填入")
         sys.exit(1)
     app = (Application.builder().token(TELEGRAM_TOKEN)
-           .post_init(post_init).post_shutdown(post_shutdown).build())
+           .post_init(post_init).post_stop(post_stop).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler(["start", "help"], cmd_help))
     app.add_handler(CommandHandler("setlang", cmd_setlang))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, on_migrate))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     if KEEP_AWAKE:
         set_keep_awake(True)
