@@ -9,6 +9,8 @@ import asyncio
 import json
 import logging
 import os
+import sys
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,18 +21,19 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from translator import GeminiTranslator, TranslationError
 
-load_dotenv()
+load_dotenv(Path(__file__).with_name(".env"))
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("translator-bot")
 
-TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DEFAULT_LANG_A = os.getenv("DEFAULT_LANG_A", "繁體中文")
 DEFAULT_LANG_B = os.getenv("DEFAULT_LANG_B", "English")
 CONTEXT_MESSAGES = int(os.getenv("CONTEXT_MESSAGES", "5"))
 REPLY_TO_ORIGINAL = os.getenv("REPLY_TO_ORIGINAL", "false").lower() == "true"
+KEEP_AWAKE = os.getenv("KEEP_AWAKE", "true").lower() == "true"
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE", Path(__file__).with_name("chat_settings.json")))
 
 TELEGRAM_MAX_LEN = 4096
@@ -176,6 +179,22 @@ async def post_init(app: Application) -> None:
     me = await app.bot.get_me()
     log.info("logged in as @%s, model=%s, default %s ⇄ %s",
              me.username, GEMINI_MODEL, DEFAULT_LANG_A, DEFAULT_LANG_B)
+    if os.getenv("BOT_STOP_ON_STDIN") == "1":
+        # 由 gui.pyw 啟動時：UI 關閉 stdin（或寫入一行）就正常關機
+        loop = asyncio.get_running_loop()
+
+        async def stop_when_running() -> None:
+            # 啟動完成前呼叫 stop_running 會被忽略，所以等到真正開始運作再停
+            while not app.running:
+                await asyncio.sleep(0.1)
+            app.stop_running()
+
+        def wait_for_stop() -> None:
+            sys.stdin.readline()
+            log.info("收到停止指令，正在關閉…")
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(stop_when_running()))
+
+        threading.Thread(target=wait_for_stop, daemon=True).start()
 
 
 async def post_shutdown(app: Application) -> None:
@@ -185,7 +204,26 @@ async def post_shutdown(app: Application) -> None:
     await app.bot_data["translator"].close()
 
 
+def set_keep_awake(on: bool) -> None:
+    """Windows：執行期間不讓電腦因閒置自動睡眠（手動睡眠、蓋上筆電仍會睡）。
+
+    這個旗標綁在呼叫的執行緒上，所以要在整個程式期間都活著的主執行緒呼叫。
+    """
+    if os.name != "nt":
+        return
+    import ctypes
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
+    if ctypes.windll.kernel32.SetThreadExecutionState(flags) == 0:
+        log.warning("無法設定防睡眠")
+    elif on:
+        log.info("防睡眠已開啟：機器人執行期間電腦不會自動睡眠")
+
+
 def main() -> None:
+    if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
+        log.error("缺少 TELEGRAM_BOT_TOKEN 或 GEMINI_API_KEY，請先在 .env（或 UI 的設定）填入")
+        sys.exit(1)
     app = (Application.builder().token(TELEGRAM_TOKEN)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler(["start", "help"], cmd_help))
@@ -194,7 +232,13 @@ def main() -> None:
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
-    app.run_polling(allowed_updates=["message"])
+    if KEEP_AWAKE:
+        set_keep_awake(True)
+    try:
+        app.run_polling(allowed_updates=["message"])
+    finally:
+        if KEEP_AWAKE:
+            set_keep_awake(False)
 
 
 if __name__ == "__main__":
