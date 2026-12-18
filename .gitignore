@@ -2,3 +2,7 @@
 .env
 chat_settings.json
 __pycache__/
+bot.log
+bot.log.1
+bot.pid
+.autostart
