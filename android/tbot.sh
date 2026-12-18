@@ -80,23 +80,32 @@ bot_pid() {
   echo "$pid"
 }
 
-download() {
+ARCHIVE="$DIR/.download.tar.gz"
+
+fetch() {
   say "下載最新版程式…"
   mkdir -p "$DIR" || die "無法建立 $DIR"
-  local tmp="$DIR/.download.tar.gz"
-  curl -fsSL "$ARCHIVE_URL" -o "$tmp" || { rm -f "$tmp"; die "下載失敗，請檢查網路"; }
+  curl -fsSL "$ARCHIVE_URL" -o "$ARCHIVE" || { rm -f "$ARCHIVE"; die "下載失敗，請檢查網路"; }
+}
+
+extract() {
   # 壓縮檔裡沒有 .env 和 chat_settings.json，所以設定不會被蓋掉
-  tar -xzf "$tmp" --strip-components=1 -C "$DIR" || { rm -f "$tmp"; die "解壓縮失敗"; }
-  rm -f "$tmp"
+  tar -xzf "$ARCHIVE" --strip-components=1 -C "$DIR" || { rm -f "$ARCHIVE"; die "解壓縮失敗"; }
+  rm -f "$ARCHIVE"
 }
 
 install_deps() {
   say "安裝套件（第一次會比較久）…"
-  if [ ! -x "$(venv_python)" ]; then
-    python -m venv "$DIR/.venv" </dev/null || die "建立 Python 虛擬環境失敗"
+  if [ ! -x "$(venv_python)" ] || ! "$(venv_python)" -m pip --version >/dev/null 2>&1; then
+    rm -rf "$DIR/.venv"
+    # Android 上的 Python 可能沒有 ensurepip，建不出自帶 pip 的虛擬環境；
+    # 那就改用系統的 pip（Termux 的 python-pip 套件），套件仍裝進虛擬環境
+    python -m venv "$DIR/.venv" </dev/null >/dev/null 2>&1 \
+      || python -m venv --without-pip --system-site-packages "$DIR/.venv" </dev/null \
+      || die "建立 Python 虛擬環境失敗"
   fi
   "$(venv_python)" -m pip install -q --disable-pip-version-check -r "$DIR/requirements.txt" </dev/null \
-    || die "安裝套件失敗，請檢查網路後按「更新程式」重試"
+    || die "安裝套件失敗，請檢查網路後按「更新翻譯機器人」重試"
 }
 
 install_shortcuts() {
@@ -173,13 +182,15 @@ cmd_status() {
 }
 
 cmd_update() {
-  local was_running=""
+  local was_running="" ok=1
+  fetch  # 先下載：沒網路時直接結束，機器人照常執行
   bot_pid >/dev/null && { was_running=1; cmd_stop; }
-  download
-  install_deps
+  ( extract && install_deps ) || ok=""
   install_shortcuts
-  say "更新完成"
+  # 更新失敗也要把原本在跑的機器人開回來
   if [ -n "$was_running" ]; then cmd_start; fi
+  [ -n "$ok" ] || die "更新沒有完成，請檢查網路後再按一次「更新翻譯機器人」"
+  say "更新完成"
 }
 
 cmd_config() {
@@ -236,10 +247,12 @@ cmd_config() {
 cmd_install() {
   if command -v pkg >/dev/null 2>&1; then
     say "安裝 Python…"
-    pkg install -y python </dev/null || die "安裝 Python 失敗，請先執行 pkg update 再重試"
+    pkg install -y python || die "安裝 Python 失敗，請先執行 pkg update 再重試"
+    pkg install -y python-pip >/dev/null 2>&1 || true
   fi
   command -v python >/dev/null 2>&1 || die "找不到 python"
-  download
+  fetch
+  extract
   install_deps
   install_shortcuts
   say ""

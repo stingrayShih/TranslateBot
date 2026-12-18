@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sys
+import _thread
 import threading
 from collections import deque
 from dataclasses import dataclass, field
@@ -230,22 +231,29 @@ async def post_init(app: Application) -> None:
     me = await app.bot.get_me()
     log.info("logged in as @%s, model=%s, default %s ⇄ %s",
              me.username, GEMINI_MODEL, DEFAULT_LANG_A, DEFAULT_LANG_B)
-    if os.getenv("BOT_STOP_ON_STDIN") == "1":
-        # 由 gui.pyw 啟動時：UI 關閉 stdin（或寫入一行）就正常關機
-        loop = asyncio.get_running_loop()
+    app.bot_data["loop"] = asyncio.get_running_loop()
 
-        async def stop_when_running() -> None:
-            # 啟動完成前呼叫 stop_running 會被忽略，所以等到真正開始運作再停
-            while not app.running:
-                await asyncio.sleep(0.1)
-            app.stop_running()
 
-        def wait_for_stop() -> None:
-            sys.stdin.readline()
-            log.info("收到停止指令，正在關閉…")
+def watch_stdin_for_stop(app: Application) -> None:
+    """由 gui.pyw 啟動時：UI 關閉 stdin（或寫入一行）就正常關機。"""
+
+    async def stop_when_running() -> None:
+        # 啟動完成前呼叫 stop_running 會被忽略，所以等到真正開始運作再停
+        while not app.running:
+            await asyncio.sleep(0.1)
+        app.stop_running()
+
+    def wait_for_stop() -> None:
+        sys.stdin.readline()
+        log.info("收到停止指令，正在關閉…")
+        loop = app.bot_data.get("loop")
+        if loop is None:
+            # 還在連線 Telegram（例如沒網路一直重試），還沒收過訊息，直接中斷即可
+            _thread.interrupt_main()
+        else:
             loop.call_soon_threadsafe(lambda: asyncio.ensure_future(stop_when_running()))
 
-        threading.Thread(target=wait_for_stop, daemon=True).start()
+    threading.Thread(target=wait_for_stop, daemon=True).start()
 
 
 async def post_stop(app: Application) -> None:
@@ -296,10 +304,15 @@ def main() -> None:
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, on_migrate))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
-    if KEEP_AWAKE:
-        set_keep_awake(True)
     try:
-        app.run_polling(allowed_updates=["message"])
+        if os.getenv("BOT_STOP_ON_STDIN") == "1":
+            watch_stdin_for_stop(app)
+        if KEEP_AWAKE:
+            set_keep_awake(True)
+        # 開機時網路常常還沒好：連不上就一直重試，不要直接結束（token 錯誤仍會立刻結束）
+        app.run_polling(allowed_updates=["message"], bootstrap_retries=-1)
+    except KeyboardInterrupt:
+        log.info("啟動完成前就收到停止指令，已停止")
     finally:
         if KEEP_AWAKE:
             set_keep_awake(False)
